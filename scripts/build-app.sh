@@ -29,7 +29,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIconFile</key><string>Headroom.icns</string>
 <key>CFBundleIconName</key><string>Headroom</string>
 <key>CFBundleVersion</key><string>$BUILD_VERSION</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
