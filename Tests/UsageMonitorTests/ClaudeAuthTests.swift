@@ -130,6 +130,27 @@ func malformedOrUnreadableClaudeRenewalReceiptFailsClosedBeforeExchange(unreadab
     #expect(!FileManager.default.fileExists(atPath: store.profile(id).appendingPathComponent("renewal.json").path))
 }
 
+@Test func claudeHelperAsksForTheFullSignInLink() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = try AccountStore(root: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = UUID()
+    try store.prepare(id)
+    #expect(try store.helperEnvironment(id)["CLAUDE_CODE_FULL_SIGN_IN_LINK"] == "1")
+}
+
+@Test func claudeLoginPromptAcceptsTheFullLinkAndRejectsOtherClientsOrMissingState() throws {
+    let link = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Aprofile+user%3Ainference&code_challenge=fixture-challenge-fixture-challenge-fixture&code_challenge_method=S256&state=fixture-state"
+    let prompt = "Opening browser to sign in…\nIf the browser didn't open, visit:\n\(link)\nPaste code here if prompted > \n"
+    #expect(LoginPrompt.parse(prompt, provider: .claude)?.url.absoluteString == link)
+    #expect(LoginPrompt.parse(prompt.replacingOccurrences(of: "claude.com/cai", with: "claude.com.evil.test/cai"), provider: .claude) == nil)
+    #expect(LoginPrompt.parse(prompt.replacingOccurrences(of: "9d1c250a-e61b-44d9-88ed-5944d1962f5e", with: "00000000-0000-0000-0000-000000000000"), provider: .claude) == nil)
+    #expect(LoginPrompt.parse(prompt.replacingOccurrences(of: "&state=fixture-state", with: ""), provider: .claude) == nil)
+    // Claude Code 2.1.330+ prints this short link unless CLAUDE_CODE_FULL_SIGN_IN_LINK is set.
+    let short = "Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?z-59xKW5mgJGZ81Kpvi7V0XceDb6J-Xe5zpdC4E-LgmbM\nPaste code here if prompted > \n"
+    #expect(LoginPrompt.parse(short, provider: .claude) == nil)
+}
+
 @Test func claudeCredentialLeaseExcludesLoginRemovalAndOtherProcessesForOnlyOneAccount() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let store = try AccountStore(root: root)
