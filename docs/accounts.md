@@ -4,7 +4,7 @@ Headroom keeps independent connections. You don't need to sign an account into y
 
 ## Claude and Codex
 
-Install the relevant official helper: [Claude Code](https://code.claude.com/docs/en/setup) or [Codex CLI](https://developers.openai.com/codex/cli/). Headroom looks in `~/.local/bin/`, `/opt/homebrew/bin/`, and `/usr/local/bin/`; it doesn't execute an arbitrary helper from your shell's `PATH`. The interfaces were checked with Claude Code 2.1.291 and Codex 0.153.4. Other versions need testing.
+Install the relevant official helper: [Claude Code](https://code.claude.com/docs/en/setup) or [Codex CLI](https://developers.openai.com/codex/cli/). Headroom looks in `~/.local/bin/`, `/opt/homebrew/bin/`, and `/usr/local/bin/`; it doesn't execute an arbitrary helper from your shell's `PATH`. The interfaces were checked with Claude Code 2.1.291 and Codex 0.153.4. Sign-in was also checked with Claude Code 2.1.331. Other versions need testing.
 
 1. Select the service in the sidebar and choose **Add account**, or use **Add account…** in the menu.
 2. Open the generated sign-in link in the browser profile for that account.

@@ -16,7 +16,7 @@
 
 Connect multiple Claude and Codex accounts, even when they aren't signed in to your local CLIs. Keep subscription limits, reset times, and API balances together without opening each dashboard.
 
-Headroom is a native SwiftUI/AppKit app. It's free and open source. The [Apple silicon download](https://github.com/jkudish/headroom/releases/tag/v0.1) is signed and notarized by Apple.
+Headroom is a native SwiftUI/AppKit app. It's free and open source. The [Apple silicon download](https://github.com/jkudish/headroom/releases/tag/v0.1.1) is signed and notarized by Apple.
 
 ## A look at the app
 
@@ -47,7 +47,7 @@ Claude, Codex, Grok / SuperGrok, Grok Bot, Amp, z.ai Coding Plan, and Antigravit
 
 You need **macOS 14 or later on an Apple silicon Mac**. Xcode isn't needed for the download. Intel builds haven't been verified. [Source-build instructions](#build-and-try-it) are below.
 
-1. Download `Headroom-0.1-arm64.zip` from [Releases](https://github.com/jkudish/headroom/releases/tag/v0.1) and unzip it.
+1. Download `Headroom-0.1.1-arm64.zip` from [Releases](https://github.com/jkudish/headroom/releases/tag/v0.1.1) and unzip it.
 2. Quit Headroom if it's running. Move `Headroom.app` to `~/Applications/`, replacing any older copy. Keep a single installed copy.
 3. Open Headroom, then choose **Add account** in the sidebar.
 

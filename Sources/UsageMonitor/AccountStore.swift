@@ -162,6 +162,9 @@ struct AccountStore: Sendable {
             "ANTHROPIC_CONFIG_DIR": home + "/.config/anthropic",
             "XDG_CONFIG_HOME": home + "/.config",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            // Claude Code 2.1.330+ shortens its sign-in link to an opaque query without client_id
+            // or state. Ask for the full link that LoginPrompt can check against Claude Code's client.
+            "CLAUDE_CODE_FULL_SIGN_IN_LINK": "1",
             "BROWSER": "/usr/bin/false", "TERM": "dumb", "NO_COLOR": "1"
         ]
     }
