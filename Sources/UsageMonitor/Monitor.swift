@@ -14,6 +14,10 @@ struct AccountEntry: Identifiable {
     var menuBarMetrics: [UsageMetric] {
         let metrics = snapshot?.metrics ?? []
         let quotas = metrics.filter { $0.kind == .quota && $0.value.map { $0.isFinite && (0...100).contains($0) } == true }
+        if account.provider == .antigravity, let first = quotas.first, let separator = first.title.range(of: " · ", options: .backwards) {
+            let group = first.title[..<separator.upperBound]
+            return Array(quotas.filter { $0.title.hasPrefix(group) && ["5-hour", "Weekly"].contains(String($0.title.dropFirst(group.count))) }.prefix(2))
+        }
         // Session then weekly, independent of backend window order. Other quotas retain their order.
         let ordered = quotas.filter { $0.title == "5-hour" } + quotas.filter { $0.title == "Weekly" }
             + quotas.filter { !["5-hour", "Weekly"].contains($0.title) }
@@ -163,12 +167,20 @@ final class Monitor {
         entries[index].refreshing = false
     }
 
+    func completeHelperLogin(_ id: UUID) {
+        if let index = entries.firstIndex(where: { $0.id == id }), entries[index].account.provider == .antigravity,
+           let saved = try? store.load().first(where: { $0.id == id }) {
+            entries[index].account.identity = saved.identity
+        }
+        Task { await refresh(id) }
+    }
+
     func refreshDue(maxAge: TimeInterval = 60, isPaused: () -> Bool = { false }) async {
         for id in entries.map(\.id) {
             guard !Task.isCancelled, !isPaused() else { return }
             guard let entry = entries.first(where: { $0.id == id }), entry.account.provider.supportsRead,
                   !entry.refreshing, !entry.resetting, let schedule = refreshSchedule[id] else { continue }
-            let due = schedule.failures == 0 && entry.account.provider != .claude
+            let due = schedule.failures == 0 && ![.claude, .antigravity].contains(entry.account.provider)
                 ? schedule.after.addingTimeInterval(maxAge - 60) : schedule.after
             if now() >= due { await refresh(id) }
         }
@@ -207,7 +219,7 @@ final class Monitor {
             try store.save(accounts)
             entries[current].account = accounts[current]
             entries[current].snapshot = snapshot
-            let interval: TimeInterval = entries[current].account.provider == .claude ? 300 : 60
+            let interval: TimeInterval = [.claude, .antigravity].contains(entries[current].account.provider) ? 300 : 60
             refreshSchedule[id] = (now().addingTimeInterval(interval), 0, false)
         } catch {
             guard requests[id] == requestID, let current = entries.firstIndex(where: { $0.id == id }) else { return }

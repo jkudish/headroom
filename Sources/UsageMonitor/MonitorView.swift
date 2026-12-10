@@ -61,7 +61,7 @@ struct MonitorView: View {
                     ProviderIcon(provider: provider).frame(width: 36, height: 36)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(provider.title).font(.title2.weight(.semibold))
-                        Text("\(accounts.count) \(accounts.count == 1 ? "account" : "accounts") · \(provider.supportsRead ? "Auto: " + (provider == .claude ? "5 min" : "1 min") : "Usage unavailable")")
+                        Text("\(accounts.count) \(accounts.count == 1 ? "account" : "accounts") · \(provider.supportsRead ? "Auto: " + ([.claude, .antigravity].contains(provider) ? "5 min" : "1 min") : "Usage unavailable")")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -202,6 +202,7 @@ struct MonitorView: View {
             Text(login.provider == .codex
                  ? "Open the link in the right browser profile, then enter the code on OpenAI's page."
                  : login.provider == .grok ? "Finish signing in in your browser. Choose the Grok account you want to connect."
+                 : login.provider == .antigravity ? "Open the link in the right browser profile. Sign in with Google within a minute, then paste the authorization code below."
                  : "Open the link in the right browser profile. Sign in, then paste Claude's code below.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 .help(login.provider == .codex ? "Enable device code authorization in ChatGPT Security settings if sign-in is blocked." : "Use the browser profile for the account you want to connect.")
@@ -242,7 +243,7 @@ struct MonitorView: View {
         openWindow()
         perform {
             guard let provider = monitor.entries.first(where: { $0.id == id })?.account.provider else { return }
-            try login.start(id, provider: provider, store: monitor.store) { id in Task { await monitor.refresh(id) } }
+            try login.start(id, provider: provider, store: monitor.store, completion: monitor.completeHelperLogin)
             monitor.beginLogin(id)
         }
     }
