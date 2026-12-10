@@ -14,9 +14,9 @@ private let antigravityReport = """
 
 @Test func antigravityParsesGroupedRemainingQuotasAndKeepsInvalidValuesUnavailable() throws {
     let snapshot = try AntigravityClient.snapshot(Data(antigravityReport.utf8), identity: nil)
-    #expect(snapshot.metrics.map(\.title) == ["Gemini Models · Weekly", "Gemini Models · 5-hour", "Claude and GPT models · 5-hour"])
-    #expect(abs((snapshot.metrics[0].value ?? 0) - 86) < 0.0001 && snapshot.metrics[0].kind == .quota)
-    #expect(snapshot.metrics[1].resetsAt != nil)
+    #expect(snapshot.metrics.map(\.title) == ["Gemini Models · 5-hour", "Gemini Models · Weekly", "Claude and GPT models · 5-hour"])
+    #expect(abs((snapshot.metrics[1].value ?? 0) - 86) < 0.0001 && snapshot.metrics[1].kind == .quota)
+    #expect(snapshot.metrics[0].resetsAt != nil)
     #expect(snapshot.metrics[2].value == nil && snapshot.metrics[2].resetsAt == nil)
 }
 
@@ -49,16 +49,17 @@ private let antigravityReport = """
     await #expect(throws: MonitorError.signInRequired) { try await client.fetch(id) }
     let directory = AntigravityAuth.home(id, store: store).appendingPathComponent(".gemini/antigravity-cli")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let token = directory.appendingPathComponent("antigravity-oauth-token")
+    let token = directory.appendingPathComponent("jetski-standalone-oauth-token")
     try Data(#"{"token": {"access_token": "a", "refresh_token": "r"}}"#.utf8).write(to: token)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
     #expect(try await client.fetch(id).metrics.count == 3)
     try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: token.path)
     await #expect(throws: MonitorError.invalidProfile) { try await client.fetch(id) }
-    let environment = try AntigravityAuth.environment(id, store: store)
+    let environment = AntigravityAuth.environment(AntigravityAuth.home(id, store: store))
     #expect(environment["HOME"] == AntigravityAuth.home(id, store: store).path && environment["SSH_TTY"] != nil)
     #expect(environment["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true")
-    #expect(environment["PATH"]?.hasPrefix(store.profile(id).appendingPathComponent("bin").path + ":") == true)
+    #expect(environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true")
+    #expect(AntigravityAuth.usageArguments == ["usage", "--json"])
 }
 
 @Test func antigravityLoginPromptAcceptsOnlyAgyGoogleOAuthLinks() {
@@ -72,11 +73,63 @@ private let antigravityReport = """
     #expect(LoginPrompt.parse(output, provider: .claude) == nil)
 }
 
-@Test func antigravitySignInRunsAgyInsidePrivatePseudoTerminal() throws {
-    guard FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/agy") || FileManager.default.isExecutableFile(atPath: "/usr/local/bin/agy") else { return }
-    let arguments = try AntigravityAuth.loginArguments()
-    #expect(AntigravityAuth.terminal.path == "/usr/bin/script")
-    #expect(Array(arguments.prefix(2)) == ["-q", "/dev/null"])
-    #expect(arguments[2].hasSuffix("/agy"))
-    #expect(Array(arguments.dropFirst(3)) == AntigravityAuth.usageArguments)
+@Test @MainActor func antigravityReconnectStagesCredentialsAndRemovalWaitsForExit() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try AccountStore(root: root)
+    let account = Account(label: "", provider: .antigravity)
+    try store.prepare(account.id)
+    try store.save([account])
+    let home = AntigravityAuth.home(account.id, store: store)
+    let existing = home.appendingPathComponent("old-session")
+    try Data().write(to: existing)
+    let binary = root.appendingPathComponent("fake-agy")
+    let script = #"""
+        #!/bin/sh
+        if [ "$*" = --version ]; then echo 1.5.27; exit; fi
+        [ "$*" = 'acp --login' ] && [ . -ef "$HOME" ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = true ] || exit 1
+        [ ! -e "$HOME/old-session" ] || exit 1
+        printf '%s\n' 'https://accounts.google.com/o/oauth2/auth?client_id=fake&code_challenge=abc&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=xyz'
+        IFS= read -r code || exit 1
+        case "$code" in
+          owner) claims=eyJzdWIiOiJvd25lciJ9 ;;
+          other) claims=eyJzdWIiOiJvdGhlciJ9 ;;
+          *) exit 1 ;;
+        esac
+        umask 077
+        mkdir -p "$HOME/.gemini/antigravity-cli"
+        printf '{"token":{"access_token":"fixture","refresh_token":"fixture"},"id_token":"a.%s.b"}\n' "$claims" > "$HOME/.gemini/antigravity-cli/jetski-standalone-oauth-token"
+        """# + "\n"
+    try Data(script.utf8).write(to: binary)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+    let login = LoginController()
+    var completions = 0
+    var cleaned = false
+    func waitFor(_ condition: () -> Bool) async throws {
+        let until = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(condition())
+    }
+    for (code, expectedCompletions) in [(nil as String?, 0), ("owner", 1), ("other", 1), ("owner", 2)] {
+        try login.start(account.id, provider: .antigravity, store: store, antigravityExecutable: binary) { _ in completions += 1 }
+        try await waitFor { login.authorizationURL != nil || login.error != nil }
+        try #require(login.authorizationURL != nil, "\(login.error ?? "No sign-in link")")
+        #expect(throws: MonitorError.loginBusy) { try store.deleteProfile(account.id) }
+        if let code { try login.submit(code) }
+        else {
+            login.cancel()
+            #expect(login.afterAntigravityCleanup { cleaned = true })
+        }
+        try await waitFor {
+            guard login.accountID == nil else { return false }
+            return (try? store.claudeLease(account.id)) != nil
+        }
+        #expect(completions == expectedCompletions)
+        #expect(cleaned)
+        #expect(FileManager.default.fileExists(atPath: existing.path) == (expectedCompletions == 0))
+        // No usage refresh has run. The identity must already survive a restart.
+        #expect(try store.load().first?.identity?.accountID == (expectedCompletions == 0 ? nil : "owner"))
+        if code == "other" { #expect(login.error == MonitorError.identityChanged.localizedDescription) }
+    }
+    #expect(try AntigravityAuth.identity(AntigravityAuth.tokenData(home))?.accountID == "owner")
 }

@@ -5,15 +5,19 @@ struct AntigravityClient: Sendable {
     var usage: (@Sendable (UUID) async throws -> Data)? = nil
 
     func fetch(_ id: UUID) async throws -> UsageSnapshot {
-        let identity = try AntigravityAuth.identity(AntigravityAuth.tokenData(id, store: store))
+        let lease = try store.claudeLease(id)
+        defer { withExtendedLifetime(lease) {} }
+        let home = AntigravityAuth.home(id, store: store)
+        _ = try AntigravityAuth.identity(AntigravityAuth.tokenData(home))
         let data: Data
         if let usage { data = try await usage(id) }
         else {
-            data = try await ScopedCLI.run(executable: AntigravityAuth.executable(), arguments: AntigravityAuth.usageArguments,
-                                           environment: AntigravityAuth.environment(id, store: store),
-                                           directory: store.profile(id), timeout: 45)
+            let executable = try AntigravityAuth.executable()
+            try await AntigravityAuth.checkVersion(executable, home: home)
+            data = try await ScopedCLI.run(executable: executable, arguments: AntigravityAuth.usageArguments,
+                                           environment: AntigravityAuth.environment(home), directory: home, timeout: 45)
         }
-        return try Self.snapshot(data, identity: identity)
+        return try Self.snapshot(data, identity: AntigravityAuth.identity(AntigravityAuth.tokenData(home)))
     }
 
     static func snapshot(_ data: Data, identity: AccountIdentity?, now: Date = Date()) throws -> UsageSnapshot {
@@ -25,7 +29,8 @@ struct AntigravityClient: Sendable {
         var metrics: [UsageMetric] = []
         for group in groups {
             guard let name = text(group["name"]), let buckets = group["buckets"] as? [[String: Any]], buckets.count <= 20 else { continue }
-            for bucket in buckets {
+            // Keep each group together and put its session meter before its weekly meter.
+            for bucket in buckets.filter({ $0["window"] as? String == "5h" }) + buckets.filter({ $0["window"] as? String == "weekly" }) {
                 let window: String
                 switch bucket["window"] as? String {
                 case "5h": window = "5-hour"
@@ -62,22 +67,16 @@ struct AntigravityClient: Sendable {
 }
 
 enum AntigravityAuth {
-    // Print mode signs in when needed, then reports quotas without running a model turn.
-    static let usageArguments = ["-p", "/usage", "--output-format", "json"]
+    static let usageArguments = ["usage", "--json"]
+    static let loginArguments = ["acp", "--login"]
     static let callback = "https://antigravity.google/oauth-callback"
-    // agy offers interactive Google sign-in only with a controlling terminal, which a
-    // menu bar app lacks. script(1) gives sign-in a private pseudo-terminal.
-    static let terminal = URL(fileURLWithPath: "/usr/bin/script")
-
-    static func loginArguments() throws -> [String] {
-        ["-q", "/dev/null", try executable().path] + usageArguments
-    }
+    private static let upgrade = MonitorError.unsupported("Install Antigravity CLI 1.5.27 or later to connect this account.")
 
     static func executable() throws -> URL {
         let paths = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy",
                      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path]
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            throw MonitorError.unsupported("Install the official Antigravity CLI (agy) with Homebrew to sign in.")
+            throw upgrade
         }
         return URL(fileURLWithPath: path)
     }
@@ -86,42 +85,46 @@ enum AntigravityAuth {
         store.profile(id).deletingLastPathComponent().appendingPathComponent("home")
     }
 
-    static func environment(_ id: UUID, store: AccountStore) throws -> [String: String] {
-        try store.prepare(id)
-        let launchers = store.profile(id).appendingPathComponent("bin")
-        try installLaunchers(launchers)
-        // SSH_TTY selects agy's file token storage inside this private home, so the
-        // user's own agy login and Keychain item are never read or replaced.
-        return ["HOME": home(id, store: store).path, "SSH_TTY": "headroom",
-                "PATH": "\(launchers.path):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    static func environment(_ home: URL) -> [String: String] {
+        // SSH requests the manual OAuth prompt; it does not isolate the macOS Keychain.
+        return ["HOME": home.path, "SSH_TTY": "headroom", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                 "AGY_CLI_DISABLE_AUTO_UPDATE": "true", "BROWSER": "/usr/bin/false", "TERM": "dumb", "NO_COLOR": "1"]
     }
 
-    // agy opens the system browser itself. Failing launchers keep sign-in inside Headroom's
-    // link and stop background refreshes from opening browser windows.
-    private static func installLaunchers(_ directory: URL) throws {
-        let manager = FileManager.default
-        var isDirectory: ObjCBool = false
-        if manager.fileExists(atPath: directory.path, isDirectory: &isDirectory) {
-            let attributes = try? manager.attributesOfItem(atPath: directory.path)
-            guard isDirectory.boolValue, attributes?[.type] as? FileAttributeType == .typeDirectory else { throw MonitorError.invalidProfile }
-        } else {
-            do { try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
-            catch { throw MonitorError.invalidProfile }
+    static func checkVersion(_ executable: URL, home: URL) async throws {
+        let data = try await ScopedCLI.run(executable: executable, arguments: ["--version"],
+                                           environment: environment(home), directory: home, timeout: 5)
+        let parts = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ".", omittingEmptySubsequences: false)
+        // This is the first version we checked for both CLI commands and explicit file storage.
+        guard parts.count == 3, parts[0] == "1", let minor = Int(parts[1]), let patch = Int(parts[2]),
+              patch >= 0, minor > 5 || (minor == 5 && patch >= 27) else { throw upgrade }
+    }
+
+    static func finishLogin(_ staging: URL, id: UUID, store: AccountStore) throws {
+        guard let identity = try identity(tokenData(staging)) else { throw MonitorError.invalidResponse }
+        let accounts = try store.load()
+        guard let index = accounts.firstIndex(where: { $0.id == id && $0.provider == .antigravity }) else {
+            throw MonitorError.invalidProfile
         }
-        for name in ["open", "xdg-open"] {
-            let file = directory.appendingPathComponent(name)
-            if let attributes = try? manager.attributesOfItem(atPath: file.path) {
-                guard attributes[.type] as? FileAttributeType == .typeRegular else { throw MonitorError.invalidProfile }
-                continue
-            }
-            guard manager.createFile(atPath: file.path, contents: Data("#!/bin/sh\nexit 1\n".utf8),
-                                     attributes: [.posixPermissions: 0o700]) else { throw MonitorError.invalidProfile }
+        if let previous = accounts[index].identity, !previous.matches(identity) { throw MonitorError.identityChanged }
+        guard !accounts.contains(where: { $0.id != id && $0.provider == .antigravity && $0.identity?.matches(identity) == true }) else {
+            throw MonitorError.duplicateAccount
+        }
+        // Bind before promoting credentials. An interruption between writes leaves the account
+        // bound to the correct subject even if it still needs to reconnect.
+        var bound = accounts
+        bound[index].identity = identity
+        try store.save(bound)
+        guard renameatx_np(AT_FDCWD, staging.path, AT_FDCWD, home(id, store: store).path, UInt32(RENAME_SWAP)) == 0 else {
+            try store.save(accounts)
+            throw MonitorError.invalidProfile
         }
     }
 
-    static func tokenData(_ id: UUID, store: AccountStore) throws -> Data {
-        var fd = open(home(id, store: store).path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    static func tokenData(_ home: URL) throws -> Data {
+        var fd = open(home.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw errno == ENOENT ? MonitorError.signInRequired : .invalidProfile }
         defer { close(fd) }
         for component in [".gemini", "antigravity-cli"] {
@@ -130,7 +133,7 @@ enum AntigravityAuth {
             close(fd)
             fd = next
         }
-        let file = openat(fd, "antigravity-oauth-token", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let file = openat(fd, "jetski-standalone-oauth-token", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else { throw errno == ENOENT ? MonitorError.signInRequired : .invalidProfile }
         defer { close(file) }
         var attributes = stat()

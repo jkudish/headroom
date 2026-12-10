@@ -126,9 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard !demo, login.accountID == nil else { return }
             do {
                 let id = try account?.id ?? monitor.add(label: "", provider: provider)
-                try login.start(id, provider: provider, store: monitor.store) { id in
-                    Task { await monitor.refresh(id) }
-                }
+                try login.start(id, provider: provider, store: monitor.store, completion: monitor.completeHelperLogin)
                 monitor.beginLogin(id)
             } catch {
                 let alert = NSAlert()
@@ -465,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func showResetDetails(_ sender: NSMenuItem) {
         if let account = selectedAccount(sender) { openResetDetails(account) }
     }
-    @objc private func quit() { login.cancel(); NSApplication.shared.terminate(nil) }
+    @objc private func quit() { NSApplication.shared.terminate(nil) }
 
     private func installApplicationMenu() {
         let main = NSMenu()
@@ -515,6 +513,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window?.deminiaturize(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        login.cancel()
+        if login.afterAntigravityCleanup({ sender.reply(toApplicationShouldTerminate: true) }) { return .terminateLater }
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

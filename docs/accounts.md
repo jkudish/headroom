@@ -21,7 +21,7 @@ For **Grok / SuperGrok**, choose browser sign-in in the connection form. Install
 
 ## Antigravity
 
-Install the official CLI with `brew install --cask antigravity-cli`. Choose **Add account → Antigravity**, open the Google link in the right browser profile, then paste the authorization code shown after sign-in. agy waits about one minute for the code. The sign-in lives in this account's private Headroom home; existing agy and Antigravity app logins aren't imported or changed.
+Install the official Antigravity CLI (1.5.27 or newer in the 1.x series) with `brew install --cask antigravity-cli`. Choose **Add account → Antigravity**, open the Google link in the right browser profile, then paste the authorization code shown after sign-in. Headroom keeps this sign-in in a private home and does not import your existing Antigravity login. To reconnect, sign into the same Google account. To monitor a different Google account, add it separately.
 
 ## API keys and tokens
 

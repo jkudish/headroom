@@ -14,27 +14,56 @@ final class LoginController {
     private var output: Pipe?
     private var buffer = ""
     private var attempt: UUID?
+    private var preparation: Task<Void, Never>?
+    private var deadline: Task<Void, Never>?
+    private var stagedLogins: Set<UUID> = []
+    private var onCleanup: (() -> Void)?
+
+    func afterAntigravityCleanup(_ completion: @escaping () -> Void) -> Bool {
+        guard !stagedLogins.isEmpty else { return false }
+        onCleanup = completion
+        return true
+    }
+
+    private func cleanStaging(_ staging: URL, attempt: UUID) {
+        try? FileManager.default.removeItem(at: staging)
+        stagedLogins.remove(attempt)
+        if stagedLogins.isEmpty {
+            let completion = onCleanup
+            onCleanup = nil
+            completion?()
+        }
+    }
 
     func start(_ id: UUID, provider: Provider = .claude, store: AccountStore,
+               antigravityExecutable: URL? = nil,
                completion: @escaping @MainActor (UUID) -> Void) throws {
         guard process == nil else { throw MonitorError.loginBusy }
         guard provider.usesHelper || provider == .grok else { throw MonitorError.invalidProfile }
         let helper = provider == .grok ? "grok" : provider == .codex ? "codex" : "claude"
         let paths = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/\(helper)").path,
                      "/opt/homebrew/bin/\(helper)", "/usr/local/bin/\(helper)"]
-        let executable = provider == .grok ? try GrokAuth.executable().path : provider == .antigravity ? AntigravityAuth.terminal.path : paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        let executable = provider == .grok ? try GrokAuth.executable().path : provider == .antigravity ? try (antigravityExecutable ?? AntigravityAuth.executable()).path : paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
         guard let executable else {
             throw MonitorError.unsupported("Install \(provider.title)'s official CLI at ~/.local/bin/\(helper) or with Homebrew.")
         }
-        let lease = provider == .claude ? try store.claudeLease(id) : nil
+        let lease = [.claude, .antigravity].contains(provider) ? try store.claudeLease(id) : nil
         let process = Process()
         let input = Pipe()
         let output = Pipe()
         let attempt = UUID()
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw MonitorError.helperFailed }
+        let staging: URL? = if provider == .antigravity {
+            store.profile(id).deletingLastPathComponent().appendingPathComponent("login-\(attempt.uuidString)")
+        } else { nil }
+        if let staging {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            stagedLogins.insert(attempt)
+        }
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = provider == .grok ? ["login", "--oauth"] : provider == .antigravity ? try AntigravityAuth.loginArguments() : provider == .codex ? CodexAuth.loginArguments : ["auth", "login", "--claudeai"]
-        process.environment = try provider == .grok ? GrokAuth.environment(id, store: store) : provider == .antigravity ? AntigravityAuth.environment(id, store: store) : provider == .codex ? CodexAuth.environment(id, store: store) : store.helperEnvironment(id)
-        process.currentDirectoryURL = store.profile(id)
+        process.arguments = provider == .grok ? ["login", "--oauth"] : provider == .antigravity ? AntigravityAuth.loginArguments : provider == .codex ? CodexAuth.loginArguments : ["auth", "login", "--claudeai"]
+        process.environment = try staging.map(AntigravityAuth.environment) ?? (provider == .grok ? GrokAuth.environment(id, store: store) : provider == .codex ? CodexAuth.environment(id, store: store) : store.helperEnvironment(id))
+        process.currentDirectoryURL = staging ?? store.profile(id)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = output
@@ -45,15 +74,23 @@ final class LoginController {
         }
         process.terminationHandler = { [weak self] process in
             let succeeded = process.terminationStatus == 0
-            Task { @MainActor in
-                defer { withExtendedLifetime(lease) {} }
+            Task { @MainActor [weak self] in
+                defer {
+                    if let staging { self?.cleanStaging(staging, attempt: attempt) }
+                    withExtendedLifetime(lease) {}
+                }
                 guard let self, self.attempt == attempt else { return }
+                let submitted = self.submitted
                 self.finish()
                 if succeeded {
                     do {
                         if provider == .claude { try store.enableDurableClaudeAccess(id) }
+                        if let staging {
+                            guard submitted else { throw MonitorError.helperFailed }
+                            try AntigravityAuth.finishLogin(staging, id: id, store: store)
+                        }
                         completion(id)
-                    } catch { self.error = MonitorError.invalidProfile.localizedDescription }
+                    } catch { self.error = (error as? MonitorError ?? .invalidProfile).localizedDescription }
                 } else { self.error = MonitorError.helperFailed.localizedDescription }
             }
         }
@@ -67,6 +104,31 @@ final class LoginController {
         deviceCode = nil
         error = nil
         submitted = false
+        if let staging {
+            let binary = URL(fileURLWithPath: executable)
+            preparation = Task { [weak self] in
+                do {
+                    try await AntigravityAuth.checkVersion(binary, home: staging)
+                    try Task.checkCancellation()
+                    try process.run()
+                    self?.preparation = nil
+                    self?.deadline = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(180)) } catch { return }
+                        guard let self, self.attempt == attempt else { return }
+                        self.cancel()
+                        self.error = MonitorError.helperFailed.localizedDescription
+                    }
+                } catch {
+                    self?.cleanStaging(staging, attempt: attempt)
+                    if let self, self.attempt == attempt {
+                        self.finish()
+                        self.error = (error as? MonitorError ?? .helperFailed).localizedDescription
+                    }
+                }
+                withExtendedLifetime(lease) {}
+            }
+            return
+        }
         do { try process.run() }
         catch { finish(); throw MonitorError.helperFailed }
     }
@@ -89,15 +151,25 @@ final class LoginController {
 
     func cancel() {
         let running = process
+        let antigravity = provider == .antigravity
         finish()
-        if running?.isRunning == true { running?.terminate() }
+        if let running, running.isRunning {
+            if antigravity {
+                // agy runs directly, so cancellation cannot leave a PTY child writing staging.
+                Darwin.kill(running.processIdentifier, SIGKILL)
+            } else { running.terminate() }
+        }
     }
 
     private func finish() {
         attempt = nil
+        preparation?.cancel()
+        preparation = nil
+        deadline?.cancel()
+        deadline = nil
         output?.fileHandleForReading.readabilityHandler = nil
         // A cancelled helper keeps the credential lease until its process really exits.
-        if process?.isRunning != true { process?.terminationHandler = nil }
+        if provider != .antigravity && process?.isRunning != true { process?.terminationHandler = nil }
         try? input?.fileHandleForWriting.close()
         try? output?.fileHandleForReading.close()
         process = nil
@@ -147,8 +219,6 @@ struct LoginPrompt {
             return Self(url: url, deviceCode: nil)
         }
         if provider == .antigravity {
-            // agy writes through a pseudo-terminal, so lines end in CRLF. Swift treats CRLF as
-            // one character, which a lookahead for the line end can't split.
             let buffer = buffer.replacingOccurrences(of: "\r\n", with: "\n")
             guard let range = buffer.range(of: #"https://accounts\.google\.com/o/oauth2/auth\?[^\s\x{1B}]+(?=\r?\n)"#, options: .regularExpression),
                   let url = URL(string: String(buffer[range])),

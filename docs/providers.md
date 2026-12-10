@@ -20,7 +20,7 @@ Claude optional reset and cloud-credit reads use a private usage extension, fall
 
 ### Antigravity coverage
 
-Headroom runs `agy -p /usage --output-format json` in a private home per account. `SSH_TTY` selects agy's file token storage, so your own agy login and Keychain item are untouched. Browser launchers are stubbed and auto-update is disabled. agy owns the Google OAuth client, token refresh, and every Cloud Code request; Headroom never embeds Google client credentials or calls those endpoints itself. Reports don't run a model turn. Remaining fractions outside 0–1 stay unavailable. **Report parsing is fixture-tested; live sign-in and payloads remain unverified in Headroom.**
+Headroom runs `agy usage --json` in a private home per account and uses `agy acp --login` for sign-in. It requests file-based storage explicitly, disables CLI auto-updates, and checks the new Google identity before replacing an account's previous sign-in. agy owns OAuth, token refresh, and all provider requests. Reports don't run a model turn. Missing or invalid remaining percentages stay unavailable. **Live sign-in, account isolation, and quota payloads remain unverified in Headroom.**
 
 ### Amp Orb coverage
 
