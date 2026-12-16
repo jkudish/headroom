@@ -25,6 +25,7 @@ enum ScopedCLI {
                     child.stop()
                     try? input.fileHandleForWriting.close()
                     try? output.fileHandleForReading.close()
+                    process.waitUntilExit()
                 }
                 func send(_ id: Int, method: String, params: [String: Any]) throws {
                     var data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": method, "params": params], options: [.withoutEscapingSlashes])
