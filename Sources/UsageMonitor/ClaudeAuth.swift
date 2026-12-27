@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -26,6 +25,9 @@ final class ClaudeCredentialLease: Sendable {
 }
 
 struct ClaudeAuth: Sendable {
+    static let helperLifetime: TimeInterval = 120
+    // Claude Code 2.1.348 reports a refused refresh token only as an HTTP status in its error text.
+    static let refusedToken = #"status code 40[01]\b"#
     let store: AccountStore
     let read: @Sendable (UUID) async throws -> Data
     let renew: @Sendable (UUID, [String: String]) async throws -> Void
@@ -46,7 +48,8 @@ struct ClaudeAuth: Sendable {
             _ = try await Task.detached {
                 try await ScopedCLI.run(executable: URL(fileURLWithPath: executable),
                     arguments: ["auth", "login", "--claudeai"], environment: environment,
-                    directory: store.profile(id), timeout: 120)
+                    directory: store.profile(id), timeout: Self.helperLifetime,
+                    rejection: Self.refusedToken)
             }.value
         }
     }
@@ -66,6 +69,15 @@ struct ClaudeAuth: Sendable {
         let expiresSoon = credential.expiresAt.map { $0 / 1000 <= Date().timeIntervalSince1970 + 900 } ?? false
         let rejected = rejectedToken == credential.accessToken
         if !expiresSoon && !rejected { return try Credential.decode(data) }
+        do { return try await renewed(id, data: data, credential: credential, rejected: rejected) }
+        catch {
+            // Renewal starts early, so a failed attempt can wait while the current token still works.
+            if !rejected, let current = try? Credential.decode(data) { return current }
+            throw error
+        }
+    }
+
+    private func renewed(_ id: UUID, data: Data, credential: Credential, rejected: Bool) async throws -> Credential {
         struct Root: Decodable {
             struct OAuth: Decodable { let refreshToken: String? }
             let claudeAiOauth: OAuth
@@ -77,38 +89,33 @@ struct ClaudeAuth: Sendable {
         }
         // Old accounts retain their direct Keychain path until explicit account-scoped consent.
         guard try store.hasDurableClaudeAccess(id) else { throw MonitorError.keychainUnavailable }
-        let fingerprint = SHA256.hash(data: Data(refresh.utf8)).map { String(format: "%02x", $0) }.joined()
-        let journal = store.profile(id).appendingPathComponent("renewal.json")
-        guard (try? journal.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
-            throw MonitorError.invalidProfile
-        }
-        if FileManager.default.fileExists(atPath: journal.path) {
-            guard let saved = try? Data(contentsOf: journal),
-                  let previous = try? JSONDecoder().decode(String.self, from: saved), previous != fingerprint else {
-                throw MonitorError.renewalUnconfirmed
+        // The lease ends with Headroom, but a helper can outlive it. A leftover marker means one may still be
+        // saving a rotated token, so wait out its lifetime before sending the same refresh token again.
+        let marker = store.profile(id).appendingPathComponent("renewal.json")
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: marker.path) {
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw MonitorError.invalidProfile }
+            if let started = attributes[.modificationDate] as? Date, abs(started.timeIntervalSinceNow) < Self.helperLifetime {
+                throw MonitorError.loginBusy
             }
         }
         var environment = try store.helperEnvironment(id)
         environment["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"] = refresh
         environment["CLAUDE_CODE_OAUTH_SCOPES"] = scopes.joined(separator: " ")
-        // Persist before exchange. Uncertain outcomes may never replay this refresh token.
-        try JSONEncoder().encode(fingerprint).write(to: journal, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
-        let receipt = try FileHandle(forWritingTo: journal)
-        defer { try? receipt.close() }
-        try receipt.synchronize()
+        try Data("{}".utf8).write(to: marker, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        var failure = MonitorError.renewalUnconfirmed
         do { try await renew(id, environment) }
-        catch MonitorError.helperMissing {
-            // Executable lookup failed before spawning: no token exchange was possible.
-            try FileManager.default.removeItem(at: journal)
-            throw MonitorError.helperMissing
-        }
-        catch { /* A failed/terminated helper may still have persisted a rotated credential. */ }
-        guard let updatedData = try? await read(id),
-              let updated = try? Credential.decode(updatedData),
+        catch MonitorError.helperMissing { throw MonitorError.helperMissing }
+        catch MonitorError.signInRequired { failure = .signInRequired }
+        // Retrying cannot cost the user more than giving up: if the token was spent, the provider rejects it
+        // and they sign in, which is the only other way forward.
+        catch { failure = .renewalFailed }
+        // A failed or terminated helper may still have persisted a rotated credential.
+        // If the read itself fails, the next check rereads the store before any exchange.
+        guard let updatedData = try? await read(id) else { throw MonitorError.renewalFailed }
+        guard let updated = try? Credential.decode(updatedData),
               let expiration = updated.expiresAt, expiration / 1000 > Date().timeIntervalSince1970 + 30,
-              updated.accessToken != credential.accessToken else { throw MonitorError.renewalUnconfirmed }
-        try FileManager.default.removeItem(at: journal)
+              updated.accessToken != credential.accessToken else { throw failure }
         return updated
     }
 
