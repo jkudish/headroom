@@ -2,7 +2,8 @@ import Foundation
 
 enum ScopedCLI {
     static func run(executable: URL, arguments: [String], environment: [String: String], directory: URL,
-                    billingRPC: Bool = false, timeout: TimeInterval = 30, notFoundStatus: Int32? = nil) async throws -> Data {
+                    billingRPC: Bool = false, timeout: TimeInterval = 30, notFoundStatus: Int32? = nil,
+                    rejection: String? = nil) async throws -> Data {
         let child = ChildProcess()
         return try await withTaskCancellationHandler {
             try await Task.detached {
@@ -16,7 +17,7 @@ enum ScopedCLI {
                 process.currentDirectoryURL = directory
                 process.standardInput = input
                 process.standardOutput = output
-                process.standardError = FileHandle.nullDevice
+                process.standardError = rejection == nil ? FileHandle.nullDevice : output
                 try child.start()
                 let deadline = DispatchWorkItem { child.stop() }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
@@ -75,6 +76,10 @@ enum ScopedCLI {
                 }
                 process.waitUntilExit()
                 if !child.stopped, let notFoundStatus, process.terminationStatus == notFoundStatus {
+                    throw MonitorError.signInRequired
+                }
+                if !child.stopped, process.terminationStatus != 0, let rejection,
+                   String(decoding: bytes, as: UTF8.self).range(of: rejection, options: .regularExpression) != nil {
                     throw MonitorError.signInRequired
                 }
                 guard !billingRPC, !child.stopped, process.terminationStatus == 0 else { throw MonitorError.helperFailed }

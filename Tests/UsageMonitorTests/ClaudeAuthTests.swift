@@ -13,10 +13,19 @@ private actor AuthFixture {
     var renewals = 0
     var persist = true
     var failAfterSave = false
-    init(_ data: [UUID: Data], persist: Bool = true, failAfterSave: Bool = false) {
+    var failReadAfterRenewal = false
+    init(_ data: [UUID: Data], persist: Bool = true, failAfterSave: Bool = false, failReadAfterRenewal: Bool = false) {
+        self.failReadAfterRenewal = failReadAfterRenewal
         self.data = data; self.persist = persist; self.failAfterSave = failAfterSave
     }
-    func read(_ id: UUID) throws -> Data { try #require(data[id]) }
+    func recover() { persist = true; failAfterSave = false }
+    func read(_ id: UUID) throws -> Data {
+        if failReadAfterRenewal, renewals > 0 {
+            failReadAfterRenewal = false
+            throw MonitorError.keychainUnavailable
+        }
+        return try #require(data[id])
+    }
     func renew(_ id: UUID, _ environment: [String: String]) throws {
         #expect(environment["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"] == "fixture-refresh")
         #expect(environment["CLAUDE_CODE_OAUTH_SCOPES"] == "user:profile user:inference")
@@ -57,21 +66,88 @@ func claudeCredentialRenewsWithinFifteenMinutesButNotEarlier(minutesLeft: Double
     #expect(await fixture.renewals == (minutesLeft == 14 ? 1 : 0))
 }
 
-@Test func uncertainClaudeRenewalIsNotReplayedAfterRelaunch() async throws {
+@Test @MainActor func failedClaudeRenewalRetriesAutomaticallyWithoutSigningInAgain() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = try AccountStore(root: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let account = Account(label: "Claude")
+    try store.prepare(account.id)
+    try store.save([account])
+    try store.enableDurableClaudeAccess(account.id)
+    let fixture = AuthFixture([account.id: oauth("expired")], persist: false, failAfterSave: true)
+    let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { try await fixture.renew($0, $1) })
+    var clock = Date()
+    let monitor = try Monitor(store: store, fetch: { id in
+        _ = try await auth.credential(id)
+        return UsageSnapshot(identity: AccountIdentity(accountID: "a", organizationID: "o", email: "a@example.test"), usage: try JSONDecoder().decode(ClaudeUsage.self, from: Data("{}".utf8)), fetchedAt: Date())
+    }, now: { clock })
+    await monitor.refresh(account.id)
+    #expect(monitor.entries[0].error == MonitorError.renewalFailed.localizedDescription)
+    await fixture.recover()
+    clock += 121
+    await monitor.refreshDue()
+    #expect(monitor.entries[0].error == nil)
+    #expect(monitor.entries[0].snapshot != nil)
+    #expect(await fixture.renewals == 2)
+}
+
+@Test func earlyClaudeRenewalFailureKeepsUsingTheCurrentTokenUnlessItWasRejected() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let store = try AccountStore(root: root)
     defer { try? FileManager.default.removeItem(at: root) }
     let id = UUID()
     try store.prepare(id)
     try store.enableDurableClaudeAccess(id)
-    let fixture = AuthFixture([id: oauth("expired")], persist: false)
-    for _ in 0..<2 {
-        let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { try await fixture.renew($0, $1) })
-        await #expect(throws: MonitorError.renewalUnconfirmed) { try await auth.credential(id) }
-    }
+    let expiry = Date().addingTimeInterval(600).timeIntervalSince1970 * 1000
+    let fixture = AuthFixture([id: oauth("still-valid", expiry: expiry)])
+    let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { _, _ in throw MonitorError.signInRequired })
+    #expect(try await auth.credential(id).accessToken == "still-valid")
+    await #expect(throws: MonitorError.signInRequired) { try await auth.credential(id, rejectedToken: "still-valid") }
+}
+
+@Test func savedClaudeRenewalIsUsedAfterOneFailedRead() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = try AccountStore(root: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = UUID()
+    try store.prepare(id)
+    try store.enableDurableClaudeAccess(id)
+    let fixture = AuthFixture([id: oauth("expired")], failReadAfterRenewal: true)
+    let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { try await fixture.renew($0, $1) })
+    await #expect(throws: MonitorError.renewalFailed) { try await auth.credential(id) }
+    #expect(try await auth.credential(id).accessToken == "renewed")
     #expect(await fixture.renewals == 1)
-    let journal = try Data(contentsOf: store.profile(id).appendingPathComponent("renewal.json"))
-    #expect(!String(decoding: journal, as: UTF8.self).contains("fixture-refresh"))
+}
+
+@Test(arguments: [60.0, 180.0])
+func claudeRenewalWaitsForAHelperLeftByAnotherLaunch(markerAge: Double) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = try AccountStore(root: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = UUID()
+    try store.prepare(id)
+    try store.enableDurableClaudeAccess(id)
+    // Releases through 0.1.2 left this file behind after any failed renewal and never tried again.
+    let marker = store.profile(id).appendingPathComponent("renewal.json")
+    try Data("receipt".utf8).write(to: marker)
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-markerAge)], ofItemAtPath: marker.path)
+    let fixture = AuthFixture([id: oauth("expired")])
+    let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { try await fixture.renew($0, $1) })
+    if markerAge < 120 {
+        await #expect(throws: MonitorError.loginBusy) { try await auth.credential(id) }
+    } else {
+        #expect(try await auth.credential(id).accessToken == "renewed")
+    }
+    #expect(await fixture.renewals == (markerAge < 120 ? 0 : 1))
+}
+
+@Test(arguments: [(400, MonitorError.signInRequired), (401, .signInRequired), (429, .helperFailed), (500, .helperFailed)])
+func onlyARefusedRefreshTokenRequiresSignIn(status: Int, expected: MonitorError) async throws {
+    await #expect(throws: expected) {
+        try await ScopedCLI.run(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "echo \"Couldn't log in: Request failed with status code \(status)\" >&2; exit 1"],
+            environment: [:], directory: FileManager.default.temporaryDirectory, rejection: ClaudeAuth.refusedToken)
+    }
 }
 
 @Test func claudeRenewalUsesPersistedCredentialsEvenIfHelperReportsFailure() async throws {
@@ -85,23 +161,6 @@ func claudeCredentialRenewsWithinFifteenMinutesButNotEarlier(minutesLeft: Double
     let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { try await fixture.renew($0, $1) })
     #expect(try await auth.credential(id).accessToken == "renewed")
     #expect(await fixture.renewals == 1)
-}
-
-@Test(arguments: [false, true])
-func malformedOrUnreadableClaudeRenewalReceiptFailsClosedBeforeExchange(unreadable: Bool) async throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let store = try AccountStore(root: root)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let id = UUID()
-    try store.prepare(id)
-    try store.enableDurableClaudeAccess(id)
-    let receipt = store.profile(id).appendingPathComponent("renewal.json")
-    try Data("incomplete receipt".utf8).write(to: receipt)
-    if unreadable { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: receipt.path) }
-    let fixture = AuthFixture([id: oauth("expired")])
-    let auth = ClaudeAuth(store: store, read: { try await fixture.read($0) }, renew: { try await fixture.renew($0, $1) })
-    await #expect(throws: MonitorError.renewalUnconfirmed) { try await auth.credential(id) }
-    #expect(await fixture.renewals == 0)
 }
 
 @Test func missingClaudeHelperDoesNotSpendOrQuarantineTheRefreshToken() async throws {

@@ -378,7 +378,7 @@ extension Credential {
 enum MonitorError: Error, LocalizedError, Equatable {
     case signInRequired, missingScope, identityChanged, duplicateAccount
     case keychainUnavailable, invalidProfile, invalidResponse, http(Int), network
-    case helperMissing, helperFailed, loginBusy, invalidCode, renewalUnconfirmed
+    case helperMissing, helperFailed, loginBusy, invalidCode, renewalUnconfirmed, renewalFailed
     case unsupported(String)
 
     var errorDescription: String? {
@@ -399,6 +399,7 @@ enum MonitorError: Error, LocalizedError, Equatable {
         case .helperFailed: "Sign-in failed. Try again."
         case .loginBusy: "This account is signing in or renewing. Wait and try again."
         case .renewalUnconfirmed: "Could not confirm renewed credentials. Sign in again to reconnect this account."
+        case .renewalFailed: "Could not renew Claude access. Retrying automatically; reconnect if this continues."
         case .invalidCode: "Paste Claude's authorization code, not an API key or URL."
         case .unsupported(let message): message
         }
